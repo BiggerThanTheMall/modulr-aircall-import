@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Modulr - Import Aircall
 // @namespace    https://github.com/BiggerThanTheMall
-// @version      1.2.2
+// @version      1.2.3
 // @description  Recherche un appel Aircall depuis la fiche client Modulr puis crée un événement d'appel normalisé.
 // @match        https://courtage.modulr.fr/fr/scripts/clients*
 // @grant        none
@@ -12,7 +12,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.2.1';
+  const VERSION = '1.2.3';
   const API_ROOT = 'https://aircallmodulr.netlify.app';
   const BTN_ID = 'modulr-aircall-import-btn';
   const MODAL_ID = 'modulr-aircall-modal';
@@ -41,33 +41,40 @@
     .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
     .toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 
+    // Contact previews and related cards can repeat the primary card's IDs.
+    function ltoaClientCard(doc) {
+        const cards = [...doc.querySelectorAll('.vcard')].filter(n =>
+            !n.closest('#clients_users_and_contacts,#related_clients,.client_association_sub_tab,span.hidden,.icons_cell'));
+        const main = cards.filter(n => n.closest('.entity_info_block_0'));
+        return (main.length ? main : cards).length === 1 ? (main[0] || cards[0]) : null;
+    }
+
   function getClientId() {
     const url = new URL(location.href);
-    const direct = url.searchParams.get('id') || url.searchParams.get('client_id') || url.searchParams.get('entity_id');
-    if (direct && /^\d+$/.test(direct)) return direct;
-    const taskLink = document.querySelector('a.task_manage[id*="entity_name:Client:entity_id:"]');
-    const match = String(taskLink?.id || '').match(/entity_id:(\d+)/i);
-    return match ? match[1] : '';
+    if (!url.pathname.endsWith('/clients_card.php')) return '';
+    const values = ['id','client_id','entity_id'].flatMap(k=>url.searchParams.getAll(k));
+    const input = document.querySelector('#client_id_')?.value;
+    if (input) values.push(input);
+    for(const action of document.querySelectorAll('a.task_manage[id^="task:0:"]')) {
+      if (action.closest('#related_clients,#clients_users_and_contacts,.client_association_sub_tab,span.hidden')) continue;
+      const match = action.id.match(/^task:0:(?:class_name|entity_name):Client:entity_id:([1-9]\d*)(?::|$)/);
+      if (match) values.push(match[1]);
+    }
+    return new Set(values).size === 1 && /^[1-9]\d*$/.test(values[0]) ? values[0] : '';
   }
 
   function getClientName() {
-    return document.querySelector('.vcard_name')?.textContent?.trim() || 'Client';
+    return ltoaClientCard(document)?.querySelector('.vcard_name,.vcard_company_name')?.textContent?.trim() || 'Client';
   }
 
   function detectCurrentCollaborator() {
-    const probes = [
-      document.querySelector('.connectedUser span.tooltip')?.getAttribute('title'),
-      document.querySelector('.connectedUser span.tooltip')?.textContent,
-      document.querySelector('.connectedUser')?.textContent,
-      document.querySelector('span.tooltip span.fa-user')?.parentElement?.getAttribute('oldtitle'),
-      document.querySelector('span.tooltip span.fa-user')?.parentElement?.textContent
-    ].filter(Boolean).map(normalizeName);
-
-    for (const collaborator of COLLABORATORS) {
-      const target = normalizeName(collaborator.modulr);
-      if (probes.some(value => value.includes(target) || target.includes(value))) return collaborator;
-    }
-    return COLLABORATORS[0];
+    const canon = value => normalizeName(value).split(' ').filter(Boolean).sort().join(' ');
+    const modern = [...document.querySelectorAll('.connectedUser .app_header_user_name')];
+    const legacy = document.querySelector('.connectedUser span.tooltip');
+    const names = (modern.length ? modern.map(el=>el.textContent) :
+      [legacy?.getAttribute('title'),legacy?.getAttribute('oldtitle'),legacy?.textContent]).map(canon).filter(n=>n.includes(' '));
+    const matches = COLLABORATORS.filter(c=>names.includes(canon(c.modulr)));
+    return matches.length === 1 ? matches[0] : null;
   }
 
   function normalizePhone(value) {
@@ -75,20 +82,11 @@
   }
 
   function getPhonesOnPage() {
-    const phones = new Set();
-    const selectors = [
-      'a[href^="tel:"]', 'input[type="tel"]', 'input[name*="phone" i]', 'input[name*="mobile" i]',
-      '[data-phone]', '[class*="phone" i]', '[class*="mobile" i]', '[id*="phone" i]', '[id*="mobile" i]'
-    ];
-    for (const node of document.querySelectorAll(selectors.join(','))) {
-      const values = [node.getAttribute?.('href')?.replace(/^tel:/i, ''), node.getAttribute?.('data-phone'), node.value, node.textContent].filter(Boolean);
-      for (const raw of values) {
-        const phone = normalizePhone(raw);
-        const digits = phone.replace(/\D/g, '');
-        if (digits.length >= 8 && digits.length <= 15) phones.add(phone);
-      }
-    }
-    return [...phones].slice(0, 10);
+    const card = ltoaClientCard(document);
+    if (!card) return [];
+    const phones = [...card.querySelectorAll('a[href^="tel:"]')].map(a =>
+      normalizePhone(a.getAttribute('href').slice(4).split(/[;?]/)[0] || a.textContent));
+    return [...new Set(phones.filter(v=>/^\+?\d{8,15}$/.test(v)))].slice(0,10);
   }
 
   async function api(path) {
@@ -214,7 +212,7 @@
   function collaboratorPicker(phones) {
     return new Promise(resolve => {
       const current = detectCurrentCollaborator();
-      const options = COLLABORATORS.map(c => `<option value="${esc(c.aircall)}" ${c.aircall === current.aircall ? 'selected' : ''}>${esc(c.modulr)}</option>`).join('');
+      const options = (current ? '' : '<option value="" selected>Choisir un collaborateur</option>') + COLLABORATORS.map(c => `<option value="${esc(c.aircall)}" ${c.aircall === current?.aircall ? 'selected' : ''}>${esc(c.modulr)}</option>`).join('');
       const modal = createModal('Récupérer un appel Aircall', `
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:16px">
           <div style="padding:12px;border:1px solid #e2e8f0;border-radius:8px;background:#f8fafc">
@@ -228,14 +226,16 @@
         </div>
         <label style="display:block;font-weight:700;margin-bottom:6px">Collaborateur concerné</label>
         <select id="aircall-collaborator" style="width:100%;box-sizing:border-box;padding:10px 11px;border:1px solid #cbd5e1;border-radius:6px;background:white;font-size:14px">${options}</select>
-        <div style="font-size:12px;color:#64748b;margin-top:7px">Le collaborateur connecté est présélectionné. Vous pouvez choisir quelqu’un d’autre avant la recherche.</div>
+        <div style="font-size:12px;color:#64748b;margin-top:7px">Vérifiez le collaborateur avant de lancer la recherche.</div>
         <div style="display:flex;justify-content:flex-end;margin-top:18px">
           <button id="aircall-search" type="button" style="padding:9px 16px;border:0;border-radius:6px;background:#4f7892;color:#fff;font-weight:700;cursor:pointer">Rechercher les appels</button>
         </div>`);
       modal.querySelector('#aircall-search').onclick = () => {
         const value = modal.querySelector('#aircall-collaborator').value;
+        const collaborator = COLLABORATORS.find(c=>c.aircall === value);
+        if (!collaborator) return alert('Sélectionnez le collaborateur concerné.');
         modal.remove();
-        resolve(COLLABORATORS.find(c => c.aircall === value) || current);
+        resolve(collaborator);
       };
     });
   }
@@ -314,6 +314,7 @@
   }
 
   async function createModulrNote(clientId, note) {
+    if (!clientId || clientId !== getClientId()) throw Error('Fiche non vérifiée.');
     const body = new URLSearchParams();
     const values = {
       mcut: '', action: 'send', mode: 'create', entity_id: String(clientId), class_name: 'Client',
@@ -337,7 +338,8 @@
     return `<div style="padding:12px 14px;border:1px solid #e2e8f0;border-radius:8px;background:#fff"><div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:#64748b;margin-bottom:6px">${esc(label)}</div><div style="white-space:pre-wrap;line-height:1.45;color:#334155">${esc(content || 'Non disponible.')}</div></div>`;
   }
 
-  async function previewAndImport(call) {
+  async function previewAndImport(call, clientId) {
+    if (!clientId || clientId !== getClientId()) throw Error('La fiche active a changé. Relancez la recherche.');
     const detail = await api(`/api/calls/${encodeURIComponent(call.id)}`);
     const note = buildNote(detail);
     const modal = createModal('Prévisualisation avant import', `
@@ -358,7 +360,8 @@
       button.disabled = true;
       button.textContent = 'Création…';
       try {
-        await createModulrNote(getClientId(), note);
+        if (clientId !== getClientId()) throw Error('Fiche modifiée. Import suspendu.');
+        await createModulrNote(clientId, note);
         modal.remove();
         alert(`${note.eventType === '49' ? 'Appel entrant' : 'Appel sortant'} créé dans ModulR.`);
         location.reload();
@@ -392,7 +395,7 @@
         return;
       }
       const selected = calls.length === 1 ? calls[0] : await chooseCall(calls, collaborator);
-      if (selected) await previewAndImport(selected);
+      if (selected) await previewAndImport(selected, clientId);
     } catch (error) {
       alert(`Aircall : ${error.message}`);
     } finally {
@@ -433,7 +436,7 @@
     const title = findEventsTitle();
     const controls = [...document.querySelectorAll('button,a,[role="button"]')].filter(isPlusControl);
     if (!controls.length) return null;
-    if (!title) return controls[0];
+    if (!title) return null;
     const tr = title.getBoundingClientRect();
     return controls
       .map(el => {
@@ -454,12 +457,22 @@
     button.type = 'button';
     button.title = `Récupérer un appel Aircall · v${VERSION}`;
     button.setAttribute('aria-label', 'Récupérer un appel Aircall');
-    button.innerHTML = `<img src="${AIRCALL_LOGO}" alt="" aria-hidden="true" width="28" height="28" style="display:block;margin:auto;pointer-events:none">`;
-    button.style.cssText = 'width:36px;height:36px;margin:0 4px;padding:4px;box-sizing:border-box;border:0;border-radius:3px;background:transparent;color:#5f86a1;font-size:19px;font-weight:700;line-height:28px;text-align:center;cursor:pointer;vertical-align:middle';
+    button.innerHTML = `<img src="${AIRCALL_LOGO}" alt="" aria-hidden="true" width="21" height="21" style="display:block;margin:auto;pointer-events:none">`;
+    button.className = 'ui_button';
+    button.style.cssText = 'width:var(--button-height,33px);height:var(--button-height,33px);margin-inline-end:6px;padding:4px;box-sizing:border-box;justify-content:center';
     button.onclick = () => run(button);
     plus.parentElement.insertBefore(button, plus);
   }
 
+  const airStyle = document.createElement('style');
+  airStyle.textContent = `
+    #modulr-aircall-modal {font-family:inherit!important;color:var(--mdr-color-text,#131f2e)}
+    #modulr-aircall-modal>div {box-sizing:border-box;max-width:95vw;max-height:90vh;overflow:auto;overscroll-behavior:contain;border-radius:var(--mdr-radius-lg,12px)!important;background:var(--mdr-color-surface,#fff)!important}
+    #modulr-aircall-modal :is(input,select,button) {font-family:inherit!important;font-size:13px!important}
+    #modulr-aircall-modal :is(#aircall-import-confirm,#aircall-search) {background:var(--mdr-color-primary,#688396)!important;min-height:var(--button-height,33px);border-radius:var(--mdr-radius-sm,6px)!important;padding:5px 12px!important;font-weight:500!important}
+    @media(max-width:600px){#modulr-aircall-modal div[style*="grid-template-columns:1fr 1fr"] {grid-template-columns:1fr!important}}
+  `;
+  document.head.append(airStyle);
   new MutationObserver(injectButton).observe(document.documentElement, { childList: true, subtree: true });
   injectButton();
   setTimeout(injectButton, 1000);
