@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Modulr - Import Aircall
 // @namespace    https://github.com/BiggerThanTheMall
-// @version      1.2.3
+// @version      1.2.4
 // @description  Recherche un appel Aircall depuis la fiche client Modulr puis crée un événement d'appel normalisé.
 // @match        https://courtage.modulr.fr/fr/scripts/clients*
 // @grant        none
@@ -12,7 +12,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.2.3';
+  const VERSION = '1.2.4';
   const API_ROOT = 'https://aircallmodulr.netlify.app';
   const BTN_ID = 'modulr-aircall-import-btn';
   const MODAL_ID = 'modulr-aircall-modal';
@@ -331,7 +331,14 @@
       body: body.toString()
     });
     if (!response.ok) throw new Error(`ModulR HTTP ${response.status}`);
-    return response.text();
+    const payload=await response.text();
+    let result=null;
+    try{result=JSON.parse(payload);}catch{}
+    if(response.redirected || !result || result.error || result.errors?.length || result.success===false ||
+       ![true,1,'1','success','ok'].includes(result.success??result.status)){
+        return {confirmed:false};
+    }
+    return {confirmed:true};
   }
 
   function section(label, content) {
@@ -361,14 +368,15 @@
       button.textContent = 'Création…';
       try {
         if (clientId !== getClientId()) throw Error('Fiche modifiée. Import suspendu.');
-        await createModulrNote(clientId, note);
+        const result=await createModulrNote(clientId, note);
         modal.remove();
-        alert(`${note.eventType === '49' ? 'Appel entrant' : 'Appel sortant'} créé dans ModulR.`);
-        location.reload();
+        if(result.confirmed)alert((note.eventType==='49'?'Appel entrant':'Appel sortant')+' créé dans ModulR.');
+        else alert('Création non confirmée. Vérifiez le journal de la fiche avant tout nouvel import de cet appel.');
+        if(getClientId()===clientId)location.reload();
       } catch (error) {
-        alert(`Erreur création événement ModulR : ${error.message}`);
-        button.disabled = false;
-        button.textContent = 'Créer l’événement dans ModulR';
+        alert('Création non confirmée. Vérifiez le journal de la fiche avant de réessayer.');
+        button.textContent='Vérifier le journal';
+        button.disabled=true;
       }
     };
   }
